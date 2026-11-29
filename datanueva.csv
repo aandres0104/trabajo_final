@@ -1,0 +1,6 @@
+distrito,tipo_inmueble_homologado,area_total_m2,dormitorios_num,banos_num,estacionamientos_num,amoblado,linea_blanca,agua_caliente,ascensor,piscina,gimnasio,lavanderia,seguridad,pet_friendly,terraza,de_estreno
+Breña,departamento,52.0,2,1.0,0.0,0,0,0,0,0,0,0,0,0,0,0
+Jesús María,departamento,56.0,2,2.0,0.0,0,1,1,1,0,1,1,0,0,0,0
+Villa El Salvador,departamento,90.0,2,1.0,0.0,0,0,0,0,0,0,0,0,0,0,0
+Pachacámac,No especificado,40.0,3,3.0,1.5,0,0,0,0,0,0,0,0,0,0,0
+Los Olivos,mini departamento,60.0,1,1.0,0.0,0,0,0,0,0,0,1,0,0,0,0
