@@ -1,53 +1,177 @@
-import streamlit as st
-import pandas as pd
+import io
 import joblib
+import numpy as np
+import pandas as pd
+import streamlit as st
 
-# Configuración de página
 st.set_page_config(
-    page_title="Clasificador de Alquileres - Lima Metropolitana",
-    page_icon="🏢",
+    page_title="Predicción de Alquileres y Zonas CAPECO - Lima",
+    page_icon="🏙️",
     layout="wide"
 )
 
-# Cargar modelo entrenado
+CAPECO_ZONES_DEFAULT = {
+    "Miraflores": "Lima Top", "San Isidro": "Lima Top", "La Molina": "Lima Top",
+    "Santiago de Surco": "Lima Top", "San Borja": "Lima Top", "Barranco": "Lima Top",
+    "Jesús María": "Lima Moderna", "Lince": "Lima Moderna", "Magdalena del Mar": "Lima Moderna",
+    "Pueblo Libre": "Lima Moderna", "San Miguel": "Lima Moderna", "Surquillo": "Lima Moderna",
+    "Cercado de Lima": "Lima Centro", "Breña": "Lima Centro", "La Victoria": "Lima Centro",
+    "Rímac": "Lima Centro", "San Luis": "Lima Centro",
+    "Ancón": "Lima Norte", "Carabayllo": "Lima Norte", "Comas": "Lima Norte",
+    "Independencia": "Lima Norte", "Los Olivos": "Lima Norte", "Puente Piedra": "Lima Norte",
+    "San Martín de Porres": "Lima Norte", "Santa Rosa": "Lima Norte",
+    "Chorrillos": "Lima Sur", "Lurín": "Lima Sur", "Pachacámac": "Lima Sur",
+    "San Juan de Miraflores": "Lima Sur", "Villa El Salvador": "Lima Sur", "Villa María del Triunfo": "Lima Sur",
+    "Ate": "Lima Este", "Chaclacayo": "Lima Este", "Cieneguilla": "Lima Este",
+    "El Agustino": "Lima Este", "Lurigancho": "Lima Este", "Lurigancho-Chosica": "Lima Este",
+    "San Juan de Lurigancho": "Lima Este", "Santa Anita": "Lima Este",
+    "Pucusana": "Lima Balnearios", "Punta Hermosa": "Lima Balnearios", "Punta Negra": "Lima Balnearios",
+    "San Bartolo": "Lima Balnearios", "Santa María del Mar": "Lima Balnearios"
+}
+
+AMEN_COLS = [
+    "amoblado", "linea_blanca", "agua_caliente", "ascensor",
+    "piscina", "gimnasio", "lavanderia", "seguridad",
+    "pet_friendly", "terraza", "de_estreno"
+]
+
+BASE_FEATURES = [
+    "distrito", "zona_capeco", "tipo_inmueble_homologado",
+    "area_total_m2", "area_por_dorm", "total_amenidades",
+    "dormitorios_num", "banos_num", "estacionamientos_num"
+] + AMEN_COLS
+
+
 @st.cache_resource
-def cargar_modelo():
-    return joblib.load("modelo_rfchurn_tunning.joblib")
+def cargar_artefacto():
+    obj = joblib.load("modelo_rfchurn_tunning.joblib")
+    if isinstance(obj, dict) and "modelo" in obj:
+        return obj
+    return {
+        "modelo": obj,
+        "capeco_zones": CAPECO_ZONES_DEFAULT,
+        "rangos_zona": {},
+        "global_rango": {"min": 250.0, "p15": 900.0, "mediana": 1800.0, "p85": 2800.0, "max": 6000.0, "n": 209},
+        "metricas_test": {}
+    }
 
-modelo = cargar_modelo()
 
-st.title("🏢 Clasificador de Rango de Alquileres en Lima Metropolitana")
-st.markdown(
-    "Aplicación de Machine Learning (**Random Forest**) para clasificar si un inmueble "
-    "pertenece al segmento **Estándar (≤ S/ 1,800)** o **Alto/Premium (> S/ 1,800)**."
-)
+artefacto = cargar_artefacto()
+modelo = artefacto["modelo"]
+capeco_map = artefacto.get("capeco_zones", CAPECO_ZONES_DEFAULT)
+rangos_zona = artefacto.get("rangos_zona", {})
+global_rango = artefacto.get("global_rango", {"min": 250.0, "p15": 900.0, "mediana": 1800.0, "p85": 2800.0, "max": 6000.0, "n": 209})
+metricas_test = artefacto.get("metricas_test", {})
 
-tab1, tab2 = st.tabs(["Predicción Individual", "Predicción por Lotes (Excel)"])
 
-# Lista de distritos presentes en la base
-distritos_lista = [
-    "Surquillo", "Jesús María", "Chorrillos", "San Miguel", "Pueblo Libre",
-    "Santiago de Surco", "Lince", "Los Olivos", "Magdalena del Mar", "La Victoria",
-    "Villa El Salvador", "San Martín de Porres", "La Molina", "Miraflores", "Comas",
-    "Barranco", "Ate", "San Borja", "Breña", "Cercado de Lima",
-    "San Juan de Miraflores", "Chaclacayo", "Lurín", "Carabayllo", "Pachacámac",
-    "El Agustino", "Rímac", "Puente Piedra", "Cieneguilla", "Villa María del Triunfo",
-    "Santa Rosa", "Independencia", "Punta Negra", "San Bartolo", "San Isidro",
-    "San Luis", "Santa Anita"
-]
+def clasificar_zona_capeco(distrito: str) -> str:
+    if not isinstance(distrito, str):
+        return "Otras Zonas"
+    return capeco_map.get(distrito.strip(), "Otras Zonas")
 
-tipos_inmueble = [
-    "departamento", "casa", "mini departamento", "habitación", "cuarto", "No especificado"
-]
+
+def obtener_limites_zona(zona: str):
+    r = rangos_zona.get(zona)
+    if r and r.get("n", 0) >= 5:
+        low = max(150.0, r["p15"] * 0.90)
+        high = r["p85"] * 1.10
+        ref = r["mediana"]
+        fuente = f"Zona {zona} (n={r['n']} en train)"
+    else:
+        low = max(150.0, global_rango["p15"] * 0.85)
+        high = global_rango["p85"] * 1.15
+        ref = global_rango["mediana"]
+        fuente = "Referencia general Lima (muestra reducida en zona)"
+    return low, high, ref, fuente
+
+
+def preparar_y_predecir(df_input: pd.DataFrame) -> pd.DataFrame:
+    df_prep = df_input.copy()
+    df_prep.columns = [str(c).strip() for c in df_prep.columns]
+
+    if "distrito" not in df_prep.columns:
+        raise ValueError("El archivo debe contener la columna 'distrito'.")
+
+    df_prep["zona_capeco"] = df_prep["distrito"].apply(clasificar_zona_capeco)
+
+    if "tipo_inmueble_homologado" not in df_prep.columns:
+        if "tipo_inmueble" in df_prep.columns:
+            df_prep["tipo_inmueble_homologado"] = df_prep["tipo_inmueble"]
+        else:
+            df_prep["tipo_inmueble_homologado"] = "departamento"
+
+    num_defaults = {
+        "area_total_m2": 70.0,
+        "dormitorios_num": 2.0,
+        "banos_num": 1.0,
+        "estacionamientos_num": 0.0
+    }
+    for col, default_val in num_defaults.items():
+        if col not in df_prep.columns:
+            df_prep[col] = default_val
+        df_prep[col] = pd.to_numeric(df_prep[col], errors="coerce").fillna(default_val)
+
+    for col in AMEN_COLS:
+        if col not in df_prep.columns:
+            df_prep[col] = 0
+        df_prep[col] = pd.to_numeric(df_prep[col], errors="coerce").fillna(0).clip(0, 1).astype(int)
+
+    df_prep["area_por_dorm"] = df_prep["area_total_m2"] / df_prep["dormitorios_num"].clip(lower=1)
+    df_prep["total_amenidades"] = df_prep[AMEN_COLS].sum(axis=1)
+
+    X_model = df_prep[BASE_FEATURES].copy()
+    preds_raw = modelo.predict(X_model)
+
+    precios_ajustados = []
+    rangos_texto = []
+    cumple_rango_original = []
+
+    for raw_val, zona in zip(preds_raw, df_prep["zona_capeco"]):
+        low, high, _, _ = obtener_limites_zona(zona)
+        cumple_rango_original.append("Sí" if (low <= raw_val <= high) else "Ajustado a zona")
+        val_final = int(round(float(np.clip(raw_val, low, high)), 0))
+        precios_ajustados.append(val_final)
+        rangos_texto.append(f"S/ {int(round(low)):,} – S/ {int(round(high)):,}")
+
+    resultado = df_input.copy()
+    resultado.insert(0, "Zona_CAPECO", df_prep["zona_capeco"])
+    resultado["Precio_Predicho_PEN"] = precios_ajustados
+    resultado["Rango_Esperado_Zona"] = rangos_texto
+    resultado["Coherencia_Zona"] = cumple_rango_original
+    return resultado
+
+
+st.title("🏙️ Estimador de Alquileres y Clasificación CAPECO — Lima Metropolitana")
+st.caption("Pipeline de Machine Learning (`Random Forest`) con validación Train/Test, clasificación por sector CAPECO y coherencia de precios por zona.")
+
+if metricas_test:
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("MAE en Test", f"S/ {metricas_test.get('mae', 0):,.2f}")
+    m2.metric("RMSE en Test", f"S/ {metricas_test.get('rmse', 0):,.2f}")
+    m3.metric("R² en Test", f"{metricas_test.get('r2', 0):.3f}")
+    m4.metric("Muestra Train / Test", f"{metricas_test.get('n_train', 0)} / {metricas_test.get('n_test', 0)}")
+
+tab1, tab2, tab3 = st.tabs([
+    "1. Predicción Individual",
+    "2. Predicción por Lotes (Excel)",
+    "3. Referencia Zonas CAPECO"
+])
+
+distritos_disponibles = sorted(list(capeco_map.keys()))
+tipos_inmueble = ["departamento", "casa", "mini departamento", "habitación", "cuarto", "No especificado"]
 
 with tab1:
-    st.subheader("Características del Inmueble")
+    st.subheader("Simulador de Alquiler Mensual (S/)")
     col1, col2, col3 = st.columns(3)
 
     with col1:
-        distrito = st.selectbox("Distrito", sorted(distritos_lista), index=sorted(distritos_lista).index("Surquillo"))
+        idx_default = distritos_disponibles.index("Surquillo") if "Surquillo" in distritos_disponibles else 0
+        distrito = st.selectbox("Distrito", distritos_disponibles, index=idx_default)
+        zona_asignada = clasificar_zona_capeco(distrito)
+        st.info(f"**Zona CAPECO clasificada:** {zona_asignada}")
+
         tipo_inmueble = st.selectbox("Tipo de Inmueble", tipos_inmueble)
-        area_total = st.number_input("Área Total (m²)", min_value=15.0, max_value=500.0, value=75.0, step=1.0)
+        area_total = st.number_input("Área Total (m²)", min_value=15.0, max_value=600.0, value=75.0, step=1.0)
 
     with col2:
         dormitorios = st.number_input("Dormitorios", min_value=1, max_value=10, value=2, step=1)
@@ -55,69 +179,115 @@ with tab1:
         estacionamientos = st.number_input("Estacionamientos", min_value=0, max_value=5, value=1, step=1)
 
     with col3:
-        st.markdown("**Equipamiento y Amenidades**")
-        amoblado = st.checkbox("Amoblado")
-        linea_blanca = st.checkbox("Línea Blanca")
-        agua_caliente = st.checkbox("Agua Caliente")
-        ascensor = st.checkbox("Ascensor")
-        piscina = st.checkbox("Piscina")
-        gimnasio = st.checkbox("Gimnasio")
-        lavanderia = st.checkbox("Lavandería")
-        seguridad = st.checkbox("Seguridad / Vigilancia")
-        pet_friendly = st.checkbox("Pet Friendly")
-        terraza = st.checkbox("Terraza")
-        de_estreno = st.checkbox("De Estreno")
+        st.markdown("**Características y Amenidades**")
+        valores_amen = {}
+        etiquetas_amen = {
+            "amoblado": "Amoblado",
+            "linea_blanca": "Línea Blanca",
+            "agua_caliente": "Agua Caliente",
+            "ascensor": "Ascensor",
+            "piscina": "Piscina",
+            "gimnasio": "Gimnasio",
+            "lavanderia": "Lavandería",
+            "seguridad": "Seguridad / Vigilancia",
+            "pet_friendly": "Pet Friendly",
+            "terraza": "Terraza",
+            "de_estreno": "De Estreno"
+        }
+        for k in AMEN_COLS:
+            valores_amen[k] = int(st.checkbox(etiquetas_amen[k], key=f"chk_{k}"))
 
-    if st.button("Predecir Segmento de Alquiler", type="primary"):
-        datos_entrada = pd.DataFrame([{
+    if st.button("Predecir Alquiler Mensual", type="primary"):
+        fila_obs = pd.DataFrame([{
             "distrito": distrito,
             "tipo_inmueble_homologado": tipo_inmueble,
             "area_total_m2": area_total,
             "dormitorios_num": dormitorios,
             "banos_num": banos,
             "estacionamientos_num": estacionamientos,
-            "amoblado": int(amoblado),
-            "linea_blanca": int(linea_blanca),
-            "agua_caliente": int(agua_caliente),
-            "ascensor": int(ascensor),
-            "piscina": int(piscina),
-            "gimnasio": int(gimnasio),
-            "lavanderia": int(lavanderia),
-            "seguridad": int(seguridad),
-            "pet_friendly": int(pet_friendly),
-            "terraza": int(terraza),
-            "de_estreno": int(de_estreno)
+            **valores_amen
         }])
 
-        prediccion = modelo.predict(datos_entrada)[0]
-        probabilidades = modelo.predict_proba(datos_entrada)[0]
+        res_ind = preparar_y_predecir(fila_obs)
+        precio_est = int(res_ind["Precio_Predicho_PEN"].iloc[0])
+        rango_str = res_ind["Rango_Esperado_Zona"].iloc[0]
+        coherencia = res_ind["Coherencia_Zona"].iloc[0]
+        low, high, mediana_z, fuente_z = obtener_limites_zona(zona_asignada)
 
         st.divider()
-        if prediccion == 1:
-            st.warning(f"**Resultado: Alquiler Alto / Premium (> S/ 1,800)** — Probabilidad: {probabilidades[1]:.1%}")
-        else:
-            st.success(f"**Resultado: Alquiler Económico / Estándar (≤ S/ 1,800)** — Probabilidad: {probabilidades[0]:.1%}")
+        r1, r2, r3 = st.columns(3)
+        r1.metric("Alquiler Mensual Estimado", f"S/ {precio_est:,}")
+        r2.metric("Zona CAPECO", zona_asignada)
+        r3.metric("Rango Coherente de Zona", rango_str)
+
+        st.caption(f"Criterio aplicado: {fuente_z} | Mediana referencial: S/ {mediana_z:,.0f} | Estado: {coherencia}")
 
 with tab2:
-    st.subheader("Carga Masiva desde Excel (datanueva.xlsx)")
-    archivo_subido = st.file_uploader("Sube tu archivo Excel (.xlsx)", type=["xlsx"])
+    st.subheader("Predicción Masiva por Lotes desde Excel (.xlsx)")
+    st.markdown("Sube un archivo `.xlsx` (como `datanueva.xlsx`). La aplicación clasificará automáticamente cada registro por **Zona CAPECO**, estimará el precio y validará que cumpla el rango de su zona.")
+
+    archivo_subido = st.file_uploader("Selecciona tu archivo Excel (.xlsx)", type=["xlsx"], key="uploader_lotes")
 
     if archivo_subido is not None:
-        df_nuevo = pd.read_excel(archivo_subido)
-        st.write("Vista previa de datos cargados:")
-        st.dataframe(df_nuevo.head())
+        try:
+            xls_up = pd.ExcelFile(archivo_subido)
+            hoja_sel = st.selectbox("Selecciona la hoja del Excel", xls_up.sheet_names, key="hoja_lotes")
+            df_lote = pd.read_excel(archivo_subido, sheet_name=hoja_sel)
 
-        if st.button("Ejecutar Predicción por Lotes"):
-            preds = modelo.predict(df_nuevo)
-            probs = modelo.predict_proba(df_nuevo)[:, 1]
+            st.write(f"**Registros cargados:** {len(df_lote)} filas × {df_lote.shape[1]} columnas")
+            st.dataframe(df_lote.head(10), use_container_width=True)
 
-            df_resultado = df_nuevo.copy()
-            df_resultado["Prediccion_Clase"] = preds
-            df_resultado["Segmento_Estimado"] = df_resultado["Prediccion_Clase"].map({
-                0: "Estándar (<= S/ 1,800)",
-                1: "Alto/Premium (> S/ 1,800)"
-            })
-            df_resultado["Probabilidad_Alto"] = (probs * 100).round(2)
+            if st.button("Calcular Predicciones por Lotes", type="primary", key="btn_lotes"):
+                with st.spinner("Procesando observaciones y aplicando reglas por Zona CAPECO..."):
+                    df_final = preparar_y_predecir(df_lote)
 
-            st.success("Predicciones generadas correctamente:")
-            st.dataframe(df_resultado)
+                st.success("Predicciones por lotes generadas correctamente.")
+
+                c_sum1, c_sum2, c_sum3 = st.columns(3)
+                c_sum1.metric("Total Inmuebles Evaluados", len(df_final))
+                c_sum2.metric("Precio Promedio Estimado", f"S/ {df_final['Precio_Predicho_PEN'].mean():,.0f}")
+                c_sum3.metric("Precio Mediano Estimado", f"S/ {df_final['Precio_Predicho_PEN'].median():,.0f}")
+
+                st.dataframe(df_final, use_container_width=True)
+
+                resumen_lote = (
+                    df_final.groupby("Zona_CAPECO", as_index=False)
+                    .agg(
+                        Registros=("Precio_Predicho_PEN", "count"),
+                        Precio_Promedio=("Precio_Predicho_PEN", "mean"),
+                        Precio_Min=("Precio_Predicho_PEN", "min"),
+                        Precio_Max=("Precio_Predicho_PEN", "max")
+                    )
+                )
+                resumen_lote["Precio_Promedio"] = resumen_lote["Precio_Promedio"].round(0).astype(int)
+                st.markdown("**Resumen del lote por Zona CAPECO:**")
+                st.dataframe(resumen_lote, use_container_width=True)
+
+                buffer = io.BytesIO()
+                with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+                    df_final.to_excel(writer, index=False, sheet_name="Predicciones")
+                    resumen_lote.to_excel(writer, index=False, sheet_name="Resumen_CAPECO")
+                buffer.seek(0)
+
+                st.download_button(
+                    label="📥 Descargar Resultados en Excel (.xlsx)",
+                    data=buffer,
+                    file_name="predicciones_alquileres_capeco.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                )
+
+        except Exception as e:
+            st.error(f"Error al procesar el archivo Excel: {e}")
+
+with tab3:
+    st.subheader("Sectores Urbanos de Lima Metropolitana (Clasificación CAPECO)")
+    filas_tabla = []
+    for dist, zon in sorted(capeco_map.items(), key=lambda x: (x[1], x[0])):
+        r_info = rangos_zona.get(zon)
+        rango_txt = f"S/ {r_info['min']:,.0f} – S/ {r_info['max']:,.0f} (Med: S/ {r_info['mediana']:,.0f})" if r_info else "Sin datos suficientes"
+        filas_tabla.append({
+            "Zona CAPECO": zon,
+            "Distrito": dist,
+            "Rango Observado (Train)": rango_txt
+        })
+    st.dataframe(pd.DataFrame(filas_tabla), use_container_width=True)
