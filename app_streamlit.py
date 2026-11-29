@@ -51,7 +51,7 @@ def cargar_artefacto():
         "modelo": obj,
         "capeco_zones": CAPECO_ZONES_DEFAULT,
         "rangos_zona": {},
-        "global_rango": {"min": 250.0, "p15": 900.0, "mediana": 1800.0, "p85": 2800.0, "max": 6000.0, "n": 209},
+        "global_rango": {"min": 350.0, "p15": 1150.0, "mediana": 1650.0, "p85": 2250.0, "max": 6000.0, "n": 1209},
         "metricas_test": {}
     }
 
@@ -60,7 +60,7 @@ artefacto = cargar_artefacto()
 modelo = artefacto["modelo"]
 capeco_map = artefacto.get("capeco_zones", CAPECO_ZONES_DEFAULT)
 rangos_zona = artefacto.get("rangos_zona", {})
-global_rango = artefacto.get("global_rango", {"min": 250.0, "p15": 900.0, "mediana": 1800.0, "p85": 2800.0, "max": 6000.0, "n": 209})
+global_rango = artefacto.get("global_rango", {"min": 350.0, "p15": 1150.0, "mediana": 1650.0, "p85": 2250.0, "max": 6000.0, "n": 1209})
 metricas_test = artefacto.get("metricas_test", {})
 
 
@@ -101,9 +101,9 @@ def preparar_y_predecir(df_input: pd.DataFrame) -> pd.DataFrame:
             df_prep["tipo_inmueble_homologado"] = "departamento"
 
     num_defaults = {
-        "area_total_m2": 70.0,
+        "area_total_m2": 75.0,
         "dormitorios_num": 2.0,
-        "banos_num": 1.0,
+        "banos_num": 1.5,
         "estacionamientos_num": 0.0
     }
     for col, default_val in num_defaults.items():
@@ -138,11 +138,18 @@ def preparar_y_predecir(df_input: pd.DataFrame) -> pd.DataFrame:
     resultado["Precio_Predicho_PEN"] = precios_ajustados
     resultado["Rango_Esperado_Zona"] = rangos_texto
     resultado["Coherencia_Zona"] = cumple_rango_original
+
+    if "precio_pen" in df_prep.columns:
+        precio_obs = pd.to_numeric(df_prep["precio_pen"], errors="coerce")
+        if precio_obs.notna().any():
+            resultado["Diferencia_PEN"] = (resultado["Precio_Predicho_PEN"] - precio_obs).round(0)
+            resultado["Error_Abs_PEN"] = (resultado["Precio_Predicho_PEN"] - precio_obs).abs().round(0)
+
     return resultado
 
 
 st.title("🏙️ Estimador de Alquileres y Clasificación CAPECO — Lima Metropolitana")
-st.caption("Pipeline de Machine Learning (`Random Forest`) con validación Train/Test, clasificación por sector CAPECO y coherencia de precios por zona.")
+st.caption("Base: `bbdd_VIVIENDA.xlsx` (1,209 registros) | Pipeline `Random Forest` con validación Train/Test, clasificación CAPECO y coherencia por zona.")
 
 if metricas_test:
     m1, m2, m3, m4 = st.columns(4)
@@ -153,12 +160,12 @@ if metricas_test:
 
 tab1, tab2, tab3 = st.tabs([
     "1. Predicción Individual",
-    "2. Predicción por Lotes (Excel)",
+    "2. Predicción por Lotes (Excel / CSV)",
     "3. Referencia Zonas CAPECO"
 ])
 
 distritos_disponibles = sorted(list(capeco_map.keys()))
-tipos_inmueble = ["departamento", "casa", "mini departamento", "habitación", "cuarto", "No especificado"]
+tipos_inmueble = ["departamento", "casa", "habitación"]
 
 with tab1:
     st.subheader("Simulador de Alquiler Mensual (S/)")
@@ -223,16 +230,20 @@ with tab1:
         st.caption(f"Criterio aplicado: {fuente_z} | Mediana referencial: S/ {mediana_z:,.0f} | Estado: {coherencia}")
 
 with tab2:
-    st.subheader("Predicción Masiva por Lotes desde Excel (.xlsx)")
-    st.markdown("Sube un archivo `.xlsx` (como `datanueva.xlsx`). La aplicación clasificará automáticamente cada registro por **Zona CAPECO**, estimará el precio y validará que cumpla el rango de su zona.")
+    st.subheader("Predicción Masiva por Lotes desde Excel (.xlsx) o CSV (.csv)")
+    st.markdown("Sube un archivo `datanueva.xlsx` o `datanueva.csv`. La aplicación clasificará cada registro por **Zona CAPECO**, estimará el precio y validará su coherencia.")
 
-    archivo_subido = st.file_uploader("Selecciona tu archivo Excel (.xlsx)", type=["xlsx"], key="uploader_lotes")
+    archivo_subido = st.file_uploader("Selecciona tu archivo Excel (.xlsx) o CSV (.csv)", type=["xlsx", "csv"], key="uploader_lotes")
 
     if archivo_subido is not None:
         try:
-            xls_up = pd.ExcelFile(archivo_subido)
-            hoja_sel = st.selectbox("Selecciona la hoja del Excel", xls_up.sheet_names, key="hoja_lotes")
-            df_lote = pd.read_excel(archivo_subido, sheet_name=hoja_sel)
+            nombre_archivo = archivo_subido.name.lower()
+            if nombre_archivo.endswith(".csv"):
+                df_lote = pd.read_csv(archivo_subido)
+            else:
+                xls_up = pd.ExcelFile(archivo_subido)
+                hoja_sel = st.selectbox("Selecciona la hoja del Excel", xls_up.sheet_names, key="hoja_lotes")
+                df_lote = pd.read_excel(archivo_subido, sheet_name=hoja_sel)
 
             st.write(f"**Registros cargados:** {len(df_lote)} filas × {df_lote.shape[1]} columnas")
             st.dataframe(df_lote.head(10), use_container_width=True)
@@ -277,7 +288,7 @@ with tab2:
                 )
 
         except Exception as e:
-            st.error(f"Error al procesar el archivo Excel: {e}")
+            st.error(f"Error al procesar el archivo: {e}")
 
 with tab3:
     st.subheader("Sectores Urbanos de Lima Metropolitana (Clasificación CAPECO)")
